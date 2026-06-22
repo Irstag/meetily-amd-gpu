@@ -47,6 +47,32 @@ if (platform === 'linux' && feature === 'cuda') {
   env.CMAKE_POSITION_INDEPENDENT_CODE = 'ON';
 }
 
+if (platform === 'win32' && feature === 'vulkan') {
+  console.log('🧰 Windows/Vulkan detected: Using Ninja for CMake builds');
+  env.CMAKE_GENERATOR = 'Ninja';
+  env.CARGO_TARGET_DIR = 'E:\\mgt';
+  // CMake's Visual Studio discovery can leak instance metadata into the
+  // environment on Windows. Ninja rejects that state, so clear it here.
+  env.CMAKE_GENERATOR_INSTANCE = '';
+  env.CMAKE_GENERATOR_PLATFORM = '';
+  env.CMAKE_GENERATOR_TOOLSET = '';
+  const ninjaCandidates = [
+    'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\Ninja\\ninja.exe',
+    'C:\\Program Files\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\Ninja\\ninja.exe',
+  ];
+  const ninjaPath = ninjaCandidates.find(candidate => fs.existsSync(candidate));
+  if (ninjaPath) {
+    env.CMAKE_MAKE_PROGRAM = ninjaPath;
+    const ninjaDir = path.dirname(ninjaPath);
+    const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') || 'PATH';
+    env[pathKey] = `${ninjaDir};${env[pathKey] || ''}`;
+    console.log(`🧰 Ninja resolved at: ${ninjaPath}`);
+    console.log(`🧰 Cargo target dir set to: ${env.CARGO_TARGET_DIR}`);
+  } else {
+    console.log('⚠️  Ninja executable not found at common Visual Studio paths; relying on PATH');
+  }
+}
+
 // Build the tauri command
 let tauriCmd = `tauri ${command}`;
 if (feature && feature !== 'none') {

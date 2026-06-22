@@ -39,6 +39,14 @@ pub struct DecodedAudio {
     pub duration_seconds: f64,
 }
 
+/// Metadata returned by the streaming decoder when we process audio in chunks.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamingAudioInfo {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_seconds: f64,
+}
+
 impl DecodedAudio {
     /// Convert decoded audio to Whisper-compatible 16kHz mono f32 format.
     ///
@@ -391,6 +399,171 @@ fn convert_to_wav_with_ffmpeg(
 /// Decode an audio file (MP4, M4A, WAV, etc.) to raw samples
 pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio> {
     decode_audio_file_with_progress(path, None)
+}
+
+/// Decode an audio file in fixed-size chunks and invoke a callback for each chunk.
+///
+/// This keeps memory bounded for long recordings by avoiding a single giant
+/// in-memory PCM buffer.
+pub fn decode_audio_file_streaming<F>(
+    path: &Path,
+    mut chunk_callback: F,
+) -> Result<StreamingAudioInfo>
+where
+    F: FnMut(&[f32], u32, u16) -> Result<()>,
+{
+    info!("Streaming decode for audio file: {}", path.display());
+
+    let (_temp_wav_guard, decode_path): (Option<tempfile::TempPath>, Cow<'_, Path>) =
+        if needs_ffmpeg_conversion(path) {
+            info!(
+                "Format requires ffmpeg pre-conversion: .{}",
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("unknown")
+            );
+            let temp_path = convert_to_wav_with_ffmpeg(path, None)?;
+            let wav_path = temp_path.to_path_buf();
+            (Some(temp_path), Cow::Owned(wav_path))
+        } else {
+            (None, Cow::Borrowed(path))
+        };
+
+    let file = std::fs::File::open(decode_path.as_ref())
+        .map_err(|e| anyhow!("Failed to open audio file '{}': {}", decode_path.display(), e))?;
+
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = decode_path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow!("Failed to probe audio format: {}", e))?;
+
+    let mut format = probed.format;
+
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| anyhow!("No audio track found in file"))?;
+
+    let track_id = track.id;
+    let sample_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or_else(|| anyhow!("Unknown sample rate"))?;
+
+    let mut channels = track
+        .codec_params
+        .channels
+        .map(|c| c.count() as u16)
+        .unwrap_or(1);
+
+    debug!(
+        "Streaming audio track: {}Hz, {} channels (from metadata)",
+        sample_rate, channels
+    );
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| anyhow!("Failed to create decoder: {}", e))?;
+
+    let expected_duration = track.codec_params.n_frames
+        .map(|frames| frames as f64 / sample_rate as f64);
+    let expected_samples = expected_duration
+        .map(|dur| (dur * sample_rate as f64 * channels as f64) as usize);
+    let mut processed_samples = 0usize;
+    let mut last_progress = 0u32;
+
+    // Keep memory bounded by flushing chunks roughly every 60 seconds of source audio.
+    const CHUNK_SECONDS: usize = 60;
+    let chunk_target_samples = sample_rate as usize * channels as usize * CHUNK_SECONDS;
+    let mut chunk_buffer: Vec<f32> = Vec::with_capacity(chunk_target_samples.max(1));
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(symphonia::core::errors::Error::IoError(ref e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(e) => {
+                warn!("Error reading packet during streaming decode: {}", e);
+                break;
+            }
+        };
+
+        if packet.track_id() != track_id {
+            continue;
+        }
+
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                if chunk_buffer.is_empty() {
+                    let spec = *decoded.spec();
+                    let actual_channels = spec.channels.count() as u16;
+                    if actual_channels != channels {
+                        info!(
+                            "Channel count corrected during streaming decode: metadata={} actual={} (using actual)",
+                            channels, actual_channels
+                        );
+                        channels = actual_channels;
+                    }
+                }
+
+                let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+                sample_buf.copy_interleaved_ref(decoded);
+                let samples = sample_buf.samples();
+                chunk_buffer.extend_from_slice(samples);
+                processed_samples += samples.len();
+
+                while chunk_buffer.len() >= chunk_target_samples {
+                    let chunk: Vec<f32> = chunk_buffer.drain(..chunk_target_samples).collect();
+                    chunk_callback(&chunk, sample_rate, channels)?;
+                }
+
+                if let Some(expected) = expected_samples {
+                    let current_progress = ((processed_samples as f64 / expected as f64) * 100.0) as u32;
+                    if current_progress >= last_progress + 10 && current_progress <= 100 {
+                        last_progress = current_progress;
+                        debug!("Streaming decode progress: {}%", current_progress);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Error decoding packet during streaming decode: {}", e);
+                continue;
+            }
+        }
+    }
+
+    if !chunk_buffer.is_empty() {
+        chunk_callback(&chunk_buffer, sample_rate, channels)?;
+    }
+
+    let total_frames = processed_samples / channels as usize;
+    let duration_seconds = total_frames as f64 / sample_rate as f64;
+
+    info!(
+        "Streaming decode complete: {} processed samples ({:.2}s) at {}Hz, {} channels",
+        processed_samples, duration_seconds, sample_rate, channels
+    );
+
+    Ok(StreamingAudioInfo {
+        sample_rate,
+        channels,
+        duration_seconds,
+    })
 }
 
 /// Decode an audio file with optional progress callback

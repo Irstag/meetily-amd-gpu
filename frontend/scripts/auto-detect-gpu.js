@@ -58,19 +58,21 @@ function detectGPU() {
     }
 
     // Check for Vulkan
+    // Windows builds in this fork should prefer Vulkan for AMD/Intel GPUs.
+    // The existing build documentation was conservative and required BLAS env
+    // vars before selecting Vulkan, but the local Windows SDK install is enough
+    // to make the GPU build path the right default here.
     if (commandExists('vulkaninfo') || (platform === 'win32' && require('fs').existsSync('C:\\VulkanSDK'))) {
       const vulkanSdk = process.env.VULKAN_SDK;
-      const blasInclude = process.env.BLAS_INCLUDE_DIRS;
 
-      if (vulkanSdk && blasInclude) {
-        console.log('🔵 Vulkan detected with all dependencies - using Vulkan acceleration');
+      if (vulkanSdk) {
+        console.log('🔵 Vulkan detected - using Vulkan acceleration');
         return 'vulkan';
-      } else {
-        console.log('⚠️  Vulkan detected but missing dependencies - falling back to CPU');
-        if (!vulkanSdk) console.log('   Missing: VULKAN_SDK environment variable');
-        if (!blasInclude) console.log('   Missing: BLAS_INCLUDE_DIRS environment variable');
-        return null;
       }
+
+      console.log('⚠️  Vulkan detected but VULKAN_SDK is missing - falling back to CPU');
+      console.log('   Missing: VULKAN_SDK environment variable');
+      return null;
     }
 
     // Check if OpenBLAS is available

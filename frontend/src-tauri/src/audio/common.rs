@@ -1,4 +1,7 @@
 use crate::api::TranscriptSegment;
+use crate::audio::audio_processing::audio_to_mono;
+use crate::audio::decoder::{decode_audio_file, decode_audio_file_streaming};
+use crate::audio::vad::{get_speech_chunks_with_progress, ContinuousVadProcessor, SpeechSegment};
 use anyhow::Result;
 use log::{debug, info};
 use once_cell::sync::Lazy;
@@ -211,9 +214,106 @@ pub(crate) fn split_segment_at_silence(
     result
 }
 
+/// Decode an audio file into speech segments while keeping memory bounded.
+///
+/// Small files keep the existing full decode path for compatibility.
+/// Large files are streamed in chunks so long meetings do not explode RAM
+/// during decode + resample.
+pub(crate) fn decode_audio_file_into_speech_segments(
+    path: &Path,
+    redemption_time_ms: u32,
+) -> Result<(Vec<SpeechSegment>, f64)> {
+    const STREAMING_SIZE_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024;
+
+    let file_size = std::fs::metadata(path)
+        .map_err(|e| anyhow::anyhow!("Failed to read audio metadata: {}", e))?
+        .len();
+
+    if file_size < STREAMING_SIZE_THRESHOLD_BYTES {
+        let decoded = decode_audio_file(path)?;
+        let samples = decoded.to_whisper_format();
+        let segments = get_speech_chunks_with_progress(&samples, redemption_time_ms, |_, _| true)?;
+        return Ok((segments, decoded.duration_seconds));
+    }
+
+    info!(
+        "Large audio file detected ({:.1} MB), using streaming decode to avoid OOM",
+        file_size as f64 / (1024.0 * 1024.0)
+    );
+
+    let mut segments: Vec<SpeechSegment> = Vec::new();
+    let mut processor: Option<ContinuousVadProcessor> = None;
+    let stream_info = decode_audio_file_streaming(path, |chunk, sample_rate, channels| {
+        if processor.is_none() {
+            processor = Some(ContinuousVadProcessor::new(sample_rate, redemption_time_ms)?);
+        }
+
+        let proc = processor.as_mut().expect("processor initialized above");
+        let mut chunk_samples = if channels > 1 {
+            audio_to_mono(chunk, channels)
+        } else {
+            chunk.to_vec()
+        };
+        sanitize_audio_samples(&mut chunk_samples);
+        let mut completed = proc.process_audio(&chunk_samples)?;
+        segments.append(&mut completed);
+        Ok(())
+    })?;
+
+    if let Some(mut proc) = processor {
+        segments.extend(proc.flush()?);
+    }
+
+    Ok((segments, stream_info.duration_seconds))
+}
+
+fn sanitize_audio_samples(samples: &mut [f32]) {
+    let max_abs = samples
+        .iter()
+        .filter(|s| s.is_finite())
+        .map(|s| s.abs())
+        .fold(0.0f32, |a, b| a.max(b));
+
+    if max_abs > 1.0 {
+        let scale = 1.0 / max_abs;
+        for sample in &mut *samples {
+            *sample *= scale;
+        }
+    }
+
+    for sample in &mut *samples {
+        if !sample.is_finite() {
+            *sample = 0.0;
+        } else {
+            *sample = sample.clamp(-1.0, 1.0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn test_decode_audio_file_into_speech_segments_handles_long_audio() {
+        let audio_path = std::env::var("TEST_AUDIO_PATH")
+            .expect("Set TEST_AUDIO_PATH to run this integration test");
+
+        let path = Path::new(&audio_path);
+        assert!(path.exists(), "Audio file not found: {}", audio_path);
+
+        let (segments, duration_seconds) =
+            decode_audio_file_into_speech_segments(path, 2000).expect("Streaming segmentation failed");
+
+        println!(
+            "Decoded {} speech segments from {:.2}s of audio",
+            segments.len(),
+            duration_seconds
+        );
+        assert!(duration_seconds > 0.0);
+        assert!(!segments.is_empty(), "Expected at least one speech segment");
+    }
 
     #[tokio::test]
     async fn test_engine_lifecycle_lock_serializes_acquirers() {
